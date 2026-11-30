@@ -2266,6 +2266,10 @@ mod tests {
             ]).await;
             t.folder("Ads").await;
             t.folder("Shops").await;
+            for id in ["red", "green", "blue", "gold"] {
+                let body = json!({ "name": id, "data": b64(json!({ "color": id })) });
+                t.admin_call(Method::PUT, &format!("/items/tag/{id}"), Some(body)).await;
+            }
             let path = "/profiles/p-1";
             let profile = |tags: &[&str]| {
                 json!({ "name": "Shop", "folder": "Ads", "data": b64(json!({})), "card": { "tags": tags } })
@@ -2504,6 +2508,8 @@ mod tests {
 
             // Unbound, tagged, moved out of its folder: each from the revision there.
             crate::space::profile::bind_proxy(Door("profile_bind_proxy"), &tk, &id, None).await.unwrap();
+            let tag = json!({ "name": "VIP", "data": b64(json!({ "color": "violet" })) });
+            t.admin_call(Method::PUT, "/items/tag/vip", Some(tag)).await;
             let tags = [(id.clone(), vec!["vip".to_string()])].into_iter().collect();
             crate::space::tags::assign(Door("tag_assign"), &tk, tags).await.unwrap();
             crate::space::profile::set_folder(Door("profile_set_folder"), &tk, &id, "").await.unwrap();

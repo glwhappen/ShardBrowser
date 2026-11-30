@@ -1,7 +1,10 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { DialogModal, SegmentControl, Select } from "@proxyshard/shardx-ui-kit";
+import { Button, DialogModal, SegmentControl, Select } from "@proxyshard/shardx-ui-kit";
 import { LockedIcon } from "../../../shared/icons";
 import { useT } from "../../../shared/i18n";
+import { TEAM_REFUSALS } from "../../../shared/api/teamRefusals";
+import { rawError } from "../../../shared/lib/errors";
+import { refocusIfLost } from "../../../shared/lib/focus";
 import { toast } from "../../../shared/model/toast";
 import { LoadError, LoadingRows } from "../../../shared/ui/ListStates";
 import {
@@ -24,6 +27,8 @@ export function RightsDialog({ member, open, onClose }: { member: TeamMember; op
   const [selected, setSelected] = useState("team");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [conflict, setConflict] = useState(false);
+  const confirmButton = useRef<HTMLButtonElement>(null);
   const presetsId = useId();
 
   // Only the last read lands: an earlier one (the dev double mount, a Retry)
@@ -84,20 +89,43 @@ export function RightsDialog({ member, open, onClose }: { member: TeamMember; op
     p === "none" ? t("team.presetNone") : p === "view" ? t("team.presetView") : p === "run" ? t("team.presetRun") : p === "edit" ? t("team.presetEdit") : t("team.presetFull");
 
   const save = async () => {
-    if (!teamId || busy) return;
+    if (!teamId || loaded === null || busy || conflict) return;
     if (!dirty) { onClose(); return; }
     setBusy(true);
     setErr(null);
     try {
-      const saved = await saveGrants(member.id, sortGrants(draft, TEAM_ACTIONS));
+      const saved = await saveGrants(member.id, sortGrants(draft, TEAM_ACTIONS), loaded);
       setLoaded(saved);
       setDraft(saved);
       toast.saved(t("team.rightsSaved", { name: member.name }));
       onClose();
     } catch (e) {
-      setErr(teamError(e));
+      const refusal = rawError(e);
+      if (refusal === TEAM_REFUSALS.grantsChanged) setConflict(true);
+      else setErr(refusal === TEAM_REFUSALS.grantsCheckUnsupported ? t("team.rightsUpdateServer") : teamError(e));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const discardAndReload = async () => {
+    if (!teamId || busy) return;
+    const mine = ++req.current;
+    setBusy(true);
+    setErr(null);
+    try {
+      const latest = await teamCall("team_admin_grants", { teamId, memberId: member.id });
+      if (mine !== req.current) return;
+      setLoaded(latest);
+      setDraft(latest);
+      setAdded([]);
+      setSelected("team");
+      setConflict(false);
+      refocusIfLost(() => confirmButton.current);
+    } catch (e) {
+      if (mine === req.current) setErr(teamError(e));
+    } finally {
+      if (mine === req.current) setBusy(false);
     }
   };
 
@@ -111,10 +139,18 @@ export function RightsDialog({ member, open, onClose }: { member: TeamMember; op
       title={t("team.rightsTitle", { name: member.name })}
       subtitle={member.active ? t("team.rightsSubtitle") : t("team.rightsSubtitleOff")}
       confirmLabel={t("team.rightsSave")}
+      confirmRef={confirmButton}
       onConfirm={() => void save()}
       isLoading={busy}
-      isDisabled={loaded === null}
-      footerNote={err ? <span role="alert" data-rights-error className="text-error-text">{err}</span> : undefined}
+      isDisabled={loaded === null || conflict}
+      footerNote={conflict ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <span role="alert" data-rights-error className="text-error-text">{t("team.rightsConflict")}{err && ` ${err}`}</span>
+          <Button variant="neutral" mode="stroke" size="xsmall" disabled={busy} onClick={() => void discardAndReload()}>
+            {t("team.rightsDiscardReload")}
+          </Button>
+        </div>
+      ) : err ? <span role="alert" data-rights-error className="text-error-text">{err}</span> : undefined}
     >
       <div className="flex flex-col gap-3 py-4">
         {loadErr ? (
@@ -130,12 +166,12 @@ export function RightsDialog({ member, open, onClose }: { member: TeamMember; op
                 size="xsmall"
                 fit
                 value={preset ?? ""}
-                items={PRESET_IDS.map((p) => ({ value: p, label: presetName(p) }))}
+                items={PRESET_IDS.map((p) => ({ value: p, label: presetName(p), disabled: busy }))}
                 onChange={(v) => setDraft((d) => applyPreset(d, row.scope, v as Preset))}
               />
             </div>
             <RightsGrid
-              editable
+              editable={!busy}
               autoFocus
               label={t("team.rightsTitle", { name: member.name })}
               rows={rows}
@@ -159,6 +195,7 @@ export function RightsDialog({ member, open, onClose }: { member: TeamMember; op
                   placeholder={t("team.addProfileRule")}
                   searchPlaceholder={t("team.findProfile")}
                   isSearchable={pickable.length > 8}
+                  disabled={busy}
                   value=""
                   options={pickable.map((p) => ({ value: p.id, label: p.name, hint: p.folder || undefined }))}
                   onChange={(id) => { setAdded((a) => [...a, id]); setSelected(`profile:${id}`); }}

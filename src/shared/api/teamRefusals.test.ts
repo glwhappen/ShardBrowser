@@ -26,6 +26,12 @@ test("the plain refusals are the backend's constants", () => {
   assert.equal(TEAM_REFUSALS.personalOnly, rustConst(mod, "PERSONAL_ONLY"));
 });
 
+test("checked permission save refusals follow the launcher backend", () => {
+  const admin = rust("space/admin.rs");
+  assert.ok(admin.includes(`const GRANTS_CHANGED: &str = "${TEAM_REFUSALS.grantsChanged}";`));
+  assert.ok(admin.includes(`const GRANTS_CHECK_UNSUPPORTED: &str = "${TEAM_REFUSALS.grantsCheckUnsupported}";`));
+});
+
 test("the worded refusals follow the backend's formats, and read back", () => {
   const error = rust("space/error.rs");
   assert.ok(error.includes(`"not allowed in this team: needs {} on the {}", n.right.replace('_', " "), n.on`), "Forbidden's format moved");

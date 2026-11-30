@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use team_model::Grant;
 
-use super::client::{Method, TeamClient, TeamError};
+use super::client::{Code, Method, TeamClient, TeamError};
+
+const GRANTS_CHANGED: &str = "member permissions changed since they were opened";
+const GRANTS_CHECK_UNSUPPORTED: &str = "the team server does not support checked permission saves";
 
 /// A member as the admin's list shows them. `last_seen_at` is None until the
 /// invite is first used: invited, not active yet.
@@ -217,10 +220,19 @@ pub async fn grants(team_id: &str, member_id: &str) -> Result<Vec<Grant>> {
 
 /// Answers the table as the server keeps it: duplicates merged, a refusal
 /// beside an allowance kept as the refusal.
-pub async fn set_grants(team_id: &str, member_id: &str, grants: &[Grant]) -> Result<Vec<Grant>> {
+pub async fn set_grants(team_id: &str, member_id: &str, grants: &[Grant], base_grants: Option<&[Grant]>) -> Result<Vec<Grant>> {
     let (c, _) = admin(team_id)?;
     let path = format!("{}/grants", member_path(member_id)?);
-    let ack: GrantsAck = c.json(Method::PUT, &path, Some(&json!({ "grants": grants }))).await?;
+    let ack: GrantsAck = if let Some(base) = base_grants {
+        let body = json!({ "grants": grants, "base_grants": base });
+        match c.json(Method::PATCH, &path, Some(&body)).await {
+            Err(e) if e.code() == Some(&Code::Stale) => bail!("{GRANTS_CHANGED}"),
+            Err(e) if e.status() == Some(405) => bail!("{GRANTS_CHECK_UNSUPPORTED}"),
+            result => result?,
+        }
+    } else {
+        c.json(Method::PUT, &path, Some(&json!({ "grants": grants }))).await?
+    };
     Ok(ack.grants)
 }
 
@@ -567,15 +579,29 @@ mod tests {
             rule(folder("Ads"), Action::Edit, false),
             rule(Scope::Team, Action::See, true),
         ];
-        let kept = set_grants(&t.id, &vera.id, &sent).await.unwrap();
+        let kept = set_grants(&t.id, &vera.id, &sent, None).await.unwrap();
         // One row a cell, the refusal over the allowance, in the server's order.
         assert_eq!(kept, [rule(Scope::Team, Action::See, true), rule(folder("Ads"), Action::Edit, false)]);
         assert_eq!(grants(&t.id, &vera.id).await.unwrap(), kept);
 
         for who in ["nobody", team_model::ADMIN_ID, "a/b"] {
             says(grants(&t.id, who).await, "no such thing");
-            says(set_grants(&t.id, who, &sent).await, "no such thing");
+            says(set_grants(&t.id, who, &sent, None).await, "no such thing");
         }
+    }
+
+    #[tokio::test]
+    async fn a_checked_grant_save_cannot_replace_another_admins_changes() {
+        let t = Team::new().await;
+        let vera = t.add("Vera", &[]);
+        let base = grants(&t.id, &vera.id).await.unwrap();
+        let first = [rule(Scope::Team, Action::See, true)];
+        let second = [rule(Scope::Team, Action::Start, true)];
+        assert_eq!(set_grants(&t.id, &vera.id, &first, Some(&base)).await.unwrap(), first);
+        says(set_grants(&t.id, &vera.id, &second, Some(&base)).await, GRANTS_CHANGED);
+        assert_eq!(grants(&t.id, &vera.id).await.unwrap(), first);
+        let reviewed = [first[0].clone(), second[0].clone()];
+        assert_eq!(set_grants(&t.id, &vera.id, &reviewed, Some(&first)).await.unwrap(), reviewed);
     }
 
     #[tokio::test]
@@ -645,7 +671,7 @@ mod tests {
         says(member_delete(&t.id, &vera.id).await, only);
         says(member_reissue(&t.id, &vera.id).await, only);
         says(grants(&t.id, &vera.id).await, only);
-        says(set_grants(&t.id, &vera.id, &[]).await, only);
+        says(set_grants(&t.id, &vera.id, &[], None).await, only);
         says(rename(&t.id, "Mine").await, only);
         says(folder_create(&t.id, "Ads", None).await, only);
         says(folder_rename(&t.id, "Ads", "B").await, only);

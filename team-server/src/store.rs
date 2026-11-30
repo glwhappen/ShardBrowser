@@ -1629,14 +1629,36 @@ impl Store {
     /// epoch. One statement per row would let a launcher fetch a half-written
     /// table, so this is a transaction and the epoch moves with it.
     pub fn set_grants(&self, member_id: &str, grants: &[Grant]) -> Result<u64> {
+        match self.write_grants(member_id, None, grants)? {
+            Ok((epoch, _)) => Ok(epoch),
+            Err(Refusal::Missing) => bail!("no such member: {member_id}"),
+            Err(e) => bail!("grants not written: {e:?}"),
+        }
+    }
+
+    /// A checked write uses the rules the editor originally read. Compare the
+    /// table, since unrelated changes to what a member can see also bump the epoch.
+    pub(crate) fn write_grants(
+        &self,
+        member_id: &str,
+        mut base_grants: Option<Vec<Grant>>,
+        grants: &[Grant],
+    ) -> Result<std::result::Result<(u64, Vec<Grant>), Refusal>> {
+        if let Some(base) = &mut base_grants {
+            view::sort_rules(base);
+        }
         let mut db = self.lock();
         let tx = db.transaction()?;
-        let exists: bool = tx
-            .query_row("SELECT 1 FROM members WHERE id = ?1", params![member_id], |_| Ok(true))
-            .optional()?
-            .unwrap_or(false);
-        if !exists {
-            bail!("no such member: {member_id}");
+        let current: Option<i64> = tx
+            .query_row("SELECT epoch FROM members WHERE id = ?1", params![member_id], |row| row.get(0))
+            .optional()?;
+        let Some(current) = current else { return Ok(Err(Refusal::Missing)) };
+        if let Some(base) = base_grants {
+            let mut stored = grants_in(&tx, member_id)?;
+            view::sort_rules(&mut stored);
+            if stored != base {
+                return Ok(Err(Refusal::Stale { current: current as u64 }));
+            }
         }
         tx.execute("DELETE FROM grants WHERE member_id = ?1", params![member_id])?;
         for g in grants {
@@ -1656,8 +1678,10 @@ impl Store {
             )?;
         }
         let epoch = bump_epoch(&tx, member_id)?;
+        let mut stored = grants_in(&tx, member_id)?;
+        view::sort_rules(&mut stored);
         tx.commit()?;
-        Ok(epoch)
+        Ok(Ok((epoch, stored)))
     }
 
     // ---- the team's own profiles ----

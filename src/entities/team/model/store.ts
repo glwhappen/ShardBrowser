@@ -17,7 +17,7 @@ export const useTeamAdmin = create<{
   removeMember: (memberId: string) => Promise<void>;
   reissue: (memberId: string) => Promise<string>;
   /** Writes a member's whole rule list; answers what the server now holds. */
-  saveGrants: (memberId: string, grants: Grant[]) => Promise<Grant[]>;
+  saveGrants: (memberId: string, grants: Grant[], baseGrants: Grant[]) => Promise<Grant[]>;
   rename: (name: string) => Promise<void>;
   createFolder: (name: string, color: string) => Promise<void>;
   /** Rename first, then the color if one is given; `renamed` hears the new
@@ -114,9 +114,9 @@ export const useTeamAdmin = create<{
       patch(putMember(r.member));
       return r.invite;
     },
-    saveGrants: async (memberId, grants) => {
+    saveGrants: async (memberId, grants, baseGrants) => {
       const { teamId, patch } = beginWrite();
-      const saved = await teamCall("team_admin_set_grants", { teamId, memberId, grants });
+      const saved = await teamCall("team_admin_set_grants", { teamId, memberId, grants, baseGrants });
       patch((o) => ({ ...o, grants: { ...o.grants, [memberId]: saved } }));
       return saved;
     },

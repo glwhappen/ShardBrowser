@@ -1,6 +1,8 @@
 import { expect, test, type Page } from "@playwright/test";
+import type { Grant } from "../src/entities/team/model/types";
+import { TEAM_REFUSALS } from "../src/shared/api/teamRefusals";
 import { openApp, reloadApp } from "./support/app";
-import { ADMIN_INVITE, dialog, joinTeam, memberRow, menu, openTeamPage, rowMenu, server, toast } from "./support/team";
+import { ADMIN_INVITE, ADMIN_TEAM, dialog, joinTeam, memberRow, menu, openTeamPage, rowMenu, server, toast } from "./support/team";
 
 // The rights editor: one member's rules as a grid of where (the whole team,
 // each folder, the profiles in none, profiles with rules of their own) by
@@ -219,6 +221,64 @@ test("Save writes the whole list, and it is there after a restart", async ({ pag
   await memberRow(page, "m-dana").click();
   await expect(cell(page, "folder:Warm-up", "delete")).toHaveAttribute("data-state", "allow");
   await expect(cell(page, "folder:Ads", "start")).toHaveAttribute("data-state", "refuse");
+});
+
+test("a stale rights draft cannot replace another admin's changes", async ({ page }) => {
+  await openRights(page);
+  const draftCell = cell(page, "folder:Warm-up", "delete");
+  const remoteCell = cell(page, "folder:Ads", "start");
+  const save = editor(page).getByRole("button", { name: "Save rights" });
+  await draftCell.click();
+
+  const remoteGrant: Grant = { scope: { kind: "folder", name: "Ads" }, action: "start", allow: false };
+  const remote = await page.evaluate(({ teamId, grant }) => {
+    const mock = (window as unknown as {
+      __shardxMock: {
+        state: { teamServers: Record<string, { members: { id: string; grants: Grant[]; epoch: number }[] }> };
+        save: () => void;
+      };
+    }).__shardxMock;
+    const member = mock.state.teamServers[teamId].members.find((m) => m.id === "m-dana")!;
+    member.grants.push(grant);
+    member.epoch++;
+    mock.save();
+    return { grants: member.grants, epoch: member.epoch };
+  }, { teamId: ADMIN_TEAM, grant: remoteGrant });
+
+  await save.click();
+  const reload = editor(page).getByRole("button", { name: "Discard draft and reload" });
+  await expect(editor(page).getByRole("alert")).toBeVisible();
+  await expect(reload).toBeVisible();
+  await expect(save).toBeDisabled();
+  await expect(draftCell).toHaveAttribute("data-state", "allow");
+  await expect(remoteCell).toHaveAttribute("data-state", "inherit");
+  expect((await server(page)).members.find((m: { id: string }) => m.id === "m-dana")).toMatchObject(remote);
+
+  await reload.click();
+  await expect(draftCell).toHaveAttribute("data-state", "inherit");
+  await expect(remoteCell).toHaveAttribute("data-state", "refuse");
+  await draftCell.click();
+  await save.click();
+  await expect(editor(page)).toHaveCount(0);
+  expect(await grantsOf(page, "m-dana")).toEqual(expect.arrayContaining([
+    remoteGrant,
+    { scope: { kind: "folder", name: "Warm-up" }, action: "delete", allow: true },
+  ]));
+});
+
+test("an older team server leaves the rights draft visible and asks for an update", async ({ page }) => {
+  await openRights(page);
+  const before = await grantsOf(page, "m-dana");
+  const draftCell = cell(page, "folder:Warm-up", "delete");
+  await draftCell.click();
+  await page.evaluate((message) => {
+    (window as unknown as { __shardxMockFailWith: Record<string, string> }).__shardxMockFailWith = { team_admin_set_grants: message };
+  }, TEAM_REFUSALS.grantsCheckUnsupported);
+
+  await editor(page).getByRole("button", { name: "Save rights" }).click();
+  await expect(editor(page).getByRole("alert")).toHaveText("Update the team server to save rights with conflict protection.");
+  await expect(draftCell).toHaveAttribute("data-state", "allow");
+  expect(await grantsOf(page, "m-dana")).toEqual(before);
 });
 
 test("unsaved changes ask before the editor closes; Keep editing keeps them", async ({ page }) => {

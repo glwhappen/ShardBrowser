@@ -201,7 +201,7 @@ mod device {
                 Ok(json!({ "member": val(&m.member), "invite": m.invite }))
             }
             "admin_set_grants" => {
-                crate::team_admin_set_grants(team()?, s(&a, "member"), from(&a["grants"])?).await.map(val)
+                crate::team_admin_set_grants(team()?, s(&a, "member"), from(&a["grants"])?, None).await.map(val)
             }
             "admin_member_delete" => crate::team_admin_member_delete(team()?, s(&a, "member")).await.map(val),
             "admin_overview" => crate::team_admin_overview(team()?).await.map(val),

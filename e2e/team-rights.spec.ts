@@ -18,6 +18,22 @@ const hint = (page: Page) => editor(page).locator("[data-rights-hint]");
 const preset = (page: Page, name: string) => editor(page).locator("[data-presets]").getByRole("radio", { name, exact: true });
 const grantsOf = async (page: Page, id: string) => (await server(page)).members.find((m: { id: string }) => m.id === id).grants;
 
+const addRemoteGrant = (page: Page, grant: Grant, removedFolder?: string) => page.evaluate(({ teamId, grant, removedFolder }) => {
+  const mock = (window as unknown as {
+    __shardxMock: {
+      state: { teamServers: Record<string, { folders: { name: string; color: string }[]; members: { id: string; grants: Grant[]; epoch: number }[] }> };
+      save: () => void;
+    };
+  }).__shardxMock;
+  const team = mock.state.teamServers[teamId];
+  if (removedFolder) team.folders = team.folders.filter((folder) => folder.name !== removedFolder);
+  const member = team.members.find((m) => m.id === "m-dana")!;
+  member.grants.push(grant);
+  member.epoch++;
+  mock.save();
+  return { grants: member.grants, epoch: member.epoch };
+}, { teamId: ADMIN_TEAM, grant, removedFolder });
+
 async function openRights(page: Page, memberId = "m-dana") {
   await openApp(page, { section: "profiles" });
   await joinTeam(page, ADMIN_INVITE);
@@ -231,19 +247,7 @@ test("a stale rights draft cannot replace another admin's changes", async ({ pag
   await draftCell.click();
 
   const remoteGrant: Grant = { scope: { kind: "folder", name: "Ads" }, action: "start", allow: false };
-  const remote = await page.evaluate(({ teamId, grant }) => {
-    const mock = (window as unknown as {
-      __shardxMock: {
-        state: { teamServers: Record<string, { members: { id: string; grants: Grant[]; epoch: number }[] }> };
-        save: () => void;
-      };
-    }).__shardxMock;
-    const member = mock.state.teamServers[teamId].members.find((m) => m.id === "m-dana")!;
-    member.grants.push(grant);
-    member.epoch++;
-    mock.save();
-    return { grants: member.grants, epoch: member.epoch };
-  }, { teamId: ADMIN_TEAM, grant: remoteGrant });
+  const remote = await addRemoteGrant(page, remoteGrant);
 
   await save.click();
   const reload = editor(page).getByRole("button", { name: "Discard draft and reload" });
@@ -264,6 +268,94 @@ test("a stale rights draft cannot replace another admin's changes", async ({ pag
     remoteGrant,
     { scope: { kind: "folder", name: "Warm-up" }, action: "delete", allow: true },
   ]));
+});
+
+test("reviewing the latest rights keeps both nonconflicting changes in the draft until Save", async ({ page }) => {
+  await openRights(page);
+  const draftCell = cell(page, "folder:Warm-up", "delete");
+  const remoteCell = cell(page, "folder:Ads", "start");
+  const save = editor(page).getByRole("button", { name: "Save rights" });
+  await draftCell.click();
+  const remoteGrant: Grant = { scope: { kind: "folder", name: "Ads" }, action: "start", allow: false };
+  const remote = await addRemoteGrant(page, remoteGrant);
+
+  await save.click();
+  const review = editor(page).getByRole("button", { name: "Review latest rights" });
+  await expect(review).toBeVisible();
+  await expect(save).toBeDisabled();
+  await review.click();
+
+  await expect(draftCell).toHaveAttribute("data-state", "allow");
+  await expect(remoteCell).toHaveAttribute("data-state", "refuse");
+  await expect(save).toBeEnabled();
+  expect((await server(page)).members.find((m: { id: string }) => m.id === "m-dana")).toMatchObject(remote);
+
+  await save.click();
+  await expect(editor(page)).toHaveCount(0);
+  expect(await grantsOf(page, "m-dana")).toEqual(expect.arrayContaining([
+    remoteGrant,
+    { scope: { kind: "folder", name: "Warm-up" }, action: "delete", allow: true },
+  ]));
+});
+
+test("two different edits to the same right require a choice before Save", async ({ page }) => {
+  await openRights(page);
+  await cell(page, "folder:Warm-up", "delete").click();
+  await cell(page, "folder:Ads", "edit").click();
+  const remoteGrant: Grant = { scope: { kind: "folder", name: "Warm-up" }, action: "delete", allow: false };
+  const remote = await addRemoteGrant(page, remoteGrant);
+  const save = editor(page).getByRole("button", { name: "Save rights" });
+  await save.click();
+  await editor(page).getByRole("button", { name: "Review latest rights" }).click();
+
+  const conflict = editor(page).getByRole("group", { name: "Delete in Warm-up" });
+  const useServer = conflict.getByRole("button", { name: "Use server (refused)" });
+  await expect(useServer).toBeVisible();
+  await expect(conflict.getByRole("button", { name: "Keep mine (allowed)" })).toBeVisible();
+  await expect(save).toBeDisabled();
+  expect((await server(page)).members.find((m: { id: string }) => m.id === "m-dana")).toMatchObject(remote);
+
+  await useServer.click();
+  await expect(cell(page, "folder:Warm-up", "delete")).toHaveAttribute("data-state", "refuse");
+  await expect(cell(page, "folder:Ads", "edit")).toHaveAttribute("data-state", "allow");
+  await expect(save).toBeEnabled();
+  expect((await server(page)).members.find((m: { id: string }) => m.id === "m-dana")).toMatchObject(remote);
+
+  await save.click();
+  await expect(editor(page)).toHaveCount(0);
+  expect(await grantsOf(page, "m-dana")).toEqual(expect.arrayContaining([
+    remoteGrant,
+    { scope: { kind: "folder", name: "Ads" }, action: "edit", allow: true },
+  ]));
+});
+
+test("review drops a pending rule for a removed folder only after acknowledgement", async ({ page }) => {
+  await openRights(page);
+  await cell(page, "folder:Warm-up", "delete").click();
+  await cell(page, "folder:Shops", "delete").click();
+  const remoteGrant: Grant = { scope: { kind: "folder", name: "Ads" }, action: "start", allow: false };
+  const remote = await addRemoteGrant(page, remoteGrant, "Warm-up");
+  const save = editor(page).getByRole("button", { name: "Save rights" });
+  await save.click();
+  await editor(page).getByRole("button", { name: "Review latest rights" }).click();
+
+  const conflict = editor(page).getByRole("group", { name: "Delete in Warm-up" });
+  await expect(conflict.getByText("This folder or profile is no longer available.")).toBeVisible();
+  await expect(conflict.getByRole("button")).toHaveText(["Use server (not set)"]);
+  await expect(save).toBeDisabled();
+  expect((await server(page)).members.find((m: { id: string }) => m.id === "m-dana")).toMatchObject(remote);
+
+  await conflict.getByRole("button", { name: "Use server (not set)" }).click();
+  await expect(row(page, "folder:Warm-up")).toHaveCount(0);
+  await expect(cell(page, "folder:Shops", "delete")).toHaveAttribute("data-state", "allow");
+  await save.click();
+  await expect(editor(page)).toHaveCount(0);
+  const saved: Grant[] = await grantsOf(page, "m-dana");
+  expect(saved).toEqual(expect.arrayContaining([
+    remoteGrant,
+    { scope: { kind: "folder", name: "Shops" }, action: "delete", allow: true },
+  ]));
+  expect(saved.some((grant) => grant.scope.kind === "folder" && grant.scope.name === "Warm-up")).toBe(false);
 });
 
 test("an older team server leaves the rights draft visible and asks for an update", async ({ page }) => {

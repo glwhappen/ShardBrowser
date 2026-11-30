@@ -11,7 +11,7 @@ export const useTeamAdmin = create<{
   status: Status;
   error: string | null;
   overview: TeamOverview | null;
-  load: (teamId: string) => Promise<void>;
+  load: (teamId: string) => Promise<TeamOverview | null>;
   createMember: (name: string) => Promise<CreatedMember>;
   setActive: (memberId: string, active: boolean) => Promise<void>;
   removeMember: (memberId: string) => Promise<void>;
@@ -77,9 +77,12 @@ export const useTeamAdmin = create<{
       set({ teamId, overview, status: overview ? "ready" : "loading", error: null });
       try {
         const overview = await teamCall("team_admin_overview", { teamId });
-        if (mine === seq) set({ overview, status: "ready" });
+        if (mine !== seq) return null;
+        set({ overview, status: "ready" });
+        return overview;
       } catch (e) {
         if (mine === seq) set({ status: overview ? "ready" : "error", error: String(e) });
+        return null;
       } finally {
         if (pendingRead === mine) pendingRead = 0;
       }

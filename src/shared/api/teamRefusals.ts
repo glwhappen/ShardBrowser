@@ -40,6 +40,8 @@ export const TEAM_REFUSALS = {
   trashTagTaken: (name: string) => `a tag named ${name} already exists`,
   /** A proxy the writer may not use, bound to a team profile (team-server api.rs `bad_proxy`). */
   badProxy: "no such proxy to bind",
+  /** A tag the writer tried to attach is no longer in the team's live tag registry. */
+  badTag: "one or more tags are no longer available",
   /** A guarded member permission save (space/admin.rs). */
   grantsChanged: "member permissions changed since they were opened",
   grantsCheckUnsupported: "the team server does not support checked permission saves",

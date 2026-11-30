@@ -527,7 +527,7 @@ impl Session {
         });
         s.mark()?;
         // Without one, a launcher that is killed leaves the browser up and nobody renewing its lease.
-        let reaper = super::reap::spawn(&s.work).map_err(|e| anyhow::anyhow!("the profile's guard process did not start: {e}"))?;
+        let reaper = super::reap::spawn(&s.work, &s.nonce).map_err(|e| anyhow::anyhow!("the profile's guard process did not start: {e}"))?;
         s.state().reaper = Some(reaper);
         all.push(s.clone());
         drop(all);

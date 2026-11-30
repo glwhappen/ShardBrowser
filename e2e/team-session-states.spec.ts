@@ -130,8 +130,8 @@ test("a late open-session list does not carry Saving… into a same-team member 
 
   const epoch = await page.evaluate(() => (window as unknown as M).__shardxMock.epoch);
   await joinTeam(page, ADMIN_INVITE.replace(/#.*$/, "#stm_mock_dana"));
-  // The same team's edition does not change when this launcher joins as Dana.
-  expect(await page.evaluate(() => (window as unknown as M).__shardxMock.epoch)).toBe(epoch);
+  // Dana enters a new edition of the same team workspace.
+  expect(await page.evaluate(() => (window as unknown as M).__shardxMock.epoch)).toBeGreaterThan(epoch);
   await expect(row(page, "FB Ads 01")).toBeVisible();
   await page.evaluate(async () => {
     (window as unknown as M).__releaseTeamSessions?.();

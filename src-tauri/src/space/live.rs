@@ -193,6 +193,7 @@ async fn connected(
     wait.reset();
     // What changed while the socket was down was not heard: read it all again.
     super::cache::heard_all(team_id, tell);
+    tell_roster(client, team_id, tell);
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await;
@@ -208,6 +209,10 @@ async fn connected(
                     Heard::Event(LiveEvent::TokenReplaced) => return Ended::Gone(Loss::Replaced),
                     Heard::Event(LiveEvent::GrantsChanged { epoch }) => {
                         perm::held_epoch(team_id).is_none_or(|held| held < epoch)
+                    }
+                    Heard::Event(LiveEvent::RosterChanged) => {
+                        tell_roster(client, team_id, tell);
+                        false
                     }
                     Heard::Event(LiveEvent::TeamChanged { what }) if what == "team" => {
                         renamed(client, team_id, tell).await;
@@ -349,6 +354,16 @@ async fn renamed(client: &TeamClient, team_id: &str, tell: &Tell) {
 fn tell_space(tell: &Tell) {
     if let Ok(st) = crate::team::state() {
         tell("space-changed", serde_json::to_value(&st.space).unwrap_or_default());
+    }
+}
+
+/// An open admin page reads the roster again. It is separate from the cached team lists.
+fn tell_roster(client: &TeamClient, team_id: &str, tell: &Tell) {
+    if crate::team::active_team().as_deref() == Some(team_id)
+        && client.is_current()
+        && crate::team::link(team_id).ok().flatten().is_some_and(|link| link.admin)
+    {
+        tell("store-changed", serde_json::json!("team-roster"));
     }
 }
 
@@ -1029,6 +1044,31 @@ mod tests {
         team::set_space(Space::Team { team_id: t.team_id.clone() }).unwrap();
         t.admin().call(Method::DELETE, "/profiles/p1", None).await.unwrap();
         until("the trash news", Duration::from_secs(5), heard).await;
+    }
+
+    #[tokio::test]
+    async fn an_active_admin_hears_the_roster_after_connecting_and_when_it_changes() {
+        let t = Joined::new(&[]).await;
+        let old_member = t.member();
+        team::join(&t.srv.url, &t.srv.admin_token).await.unwrap();
+        let roster_events = || t.told.lock().unwrap().iter().filter(|(event, payload)| {
+            event == "store-changed" && payload == "team-roster"
+        }).count();
+
+        t.follow();
+        until("the connected admin's roster", Duration::from_secs(5), || roster_events() > 0).await;
+        let before = roster_events();
+        t.admin().call(Method::POST, "/admin/members", Some(&json!({ "name": "Riley" }))).await.unwrap();
+        until("the roster change", Duration::from_secs(5), || roster_events() > before).await;
+
+        let told = t.told.clone();
+        let tell: Tell = Arc::new(move |event, payload| told.lock().unwrap().push((event.to_string(), payload)));
+        let before = roster_events();
+        tell_roster(&old_member, &t.team_id, &tell);
+        assert_eq!(roster_events(), before);
+        team::set_space(Space::Personal).unwrap();
+        tell_roster(&t.member(), &t.team_id, &tell);
+        assert_eq!(roster_events(), before);
     }
 
     #[test]

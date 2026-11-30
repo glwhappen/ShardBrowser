@@ -242,7 +242,7 @@ function TeamView({ team }: { team: TeamLink }) {
     const now = activeTeam(useSpace.getState().state);
     if (now?.id === team.id && now.admin) void load(now.id);
   };
-  useStoreChanged(refresh, ["folders"]);
+  useStoreChanged(refresh, ["folders", "team-roster"]);
 
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const life = useDialogLife(dialog != null);

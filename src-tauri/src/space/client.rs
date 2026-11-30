@@ -1027,6 +1027,8 @@ pub enum LiveEvent {
     Revoked,
     /// The admin re-issued the token: this one stops working now.
     TokenReplaced,
+    /// An admin's roster or a member's access changed.
+    RosterChanged,
     /// News about the team's own data; `what` is "team" for its name.
     TeamChanged { what: String },
     /// News about the member's own space, which sync follows.
@@ -1568,6 +1570,8 @@ mod tests {
         assert_eq!(e, LiveEvent::Revoked);
         let e: LiveEvent = serde_json::from_str(r#"{"kind":"token-replaced"}"#).unwrap();
         assert_eq!(e, LiveEvent::TokenReplaced);
+        let e: LiveEvent = serde_json::from_str(r#"{"kind":"roster-changed"}"#).unwrap();
+        assert_eq!(e, LiveEvent::RosterChanged);
         let e: LiveEvent = serde_json::from_str(r#"{"kind":"team-changed","what":"profile","id":"p1"}"#).unwrap();
         assert_eq!(e, LiveEvent::TeamChanged { what: "profile".into() });
         let e: LiveEvent = serde_json::from_str(r#"{"kind":"personal-changed","what":"profile","id":"p1"}"#).unwrap();

@@ -25,12 +25,6 @@ export const useTeamAdmin = create<{
   editFolder: (name: string, next: string, color: string | null, renamed?: (now: string) => void) => Promise<void>;
   deleteFolder: (name: string) => Promise<void>;
 }>((set, get) => {
-  /** The team the page shows; a call made for another one is never applied. */
-  const id = () => {
-    const teamId = get().teamId;
-    if (!teamId) throw new Error("no team");
-    return teamId;
-  };
   // Only the last read lands, and a change made meanwhile outdates it: an
   // overview read before an add must not put the list back without it.
   let seq = 0;
@@ -52,6 +46,24 @@ export const useTeamAdmin = create<{
     grants: old === f.name ? o.grants : mapRules(o, (g) => (g.scope.kind === "folder" && g.scope.name === old ? { ...g, scope: { kind: "folder", name: f.name } } : g)),
   });
 
+  let latestRead = 0;
+  let pendingRead = 0;
+  const beginWrite = () => {
+    const teamId = get().teamId;
+    if (!teamId) throw new Error("no team");
+    const readBeforeWrite = latestRead;
+    const wasReading = pendingRead !== 0;
+    const apply = (fn: (overview: TeamOverview) => TeamOverview) => {
+      patch(teamId, fn);
+      // A read may have included another admin's change. Fetch both writes
+      // again once this write has answered, regardless of which reply won.
+      if (!wasReading && readBeforeWrite === latestRead) return;
+      const current = get();
+      if (current.teamId === teamId) void current.load(teamId);
+    };
+    return { teamId, patch: apply };
+  };
+
   return {
     teamId: null,
     status: "idle",
@@ -59,6 +71,7 @@ export const useTeamAdmin = create<{
     overview: null,
     load: async (teamId) => {
       const mine = ++seq;
+      latestRead = pendingRead = mine;
       const current = get();
       const overview = current.teamId === teamId ? current.overview : null;
       set({ teamId, overview, status: overview ? "ready" : "loading", error: null });
@@ -67,14 +80,16 @@ export const useTeamAdmin = create<{
         if (mine === seq) set({ overview, status: "ready" });
       } catch (e) {
         if (mine === seq) set({ status: overview ? "ready" : "error", error: String(e) });
+      } finally {
+        if (pendingRead === mine) pendingRead = 0;
       }
     },
     createMember: async (name) => {
-      const teamId = id();
+      const { teamId, patch } = beginWrite();
       const r = await teamCall("team_admin_member_create", { teamId, name });
       // A background read may already include the newly created row.
       if (!get().overview?.members.some((m) => m.id === r.member.id)) {
-        patch(teamId, (o) => ({
+        patch((o) => ({
           ...o,
           members: [...o.members, r.member],
           grants: o.grants ? { ...o.grants, [r.member.id]: [] } : o.grants,
@@ -83,59 +98,59 @@ export const useTeamAdmin = create<{
       return r;
     },
     setActive: async (memberId, active) => {
-      const teamId = id();
+      const { teamId, patch } = beginWrite();
       const m = await teamCall("team_admin_member_set_active", { teamId, memberId, active });
-      patch(teamId, putMember(m));
+      patch(putMember(m));
     },
     removeMember: async (memberId) => {
-      const teamId = id();
+      const { teamId, patch } = beginWrite();
       await teamCall("team_admin_member_delete", { teamId, memberId });
-      patch(teamId, (o) => ({ ...o, members: o.members.filter((m) => m.id !== memberId) }));
+      patch((o) => ({ ...o, members: o.members.filter((m) => m.id !== memberId) }));
     },
     reissue: async (memberId) => {
-      const teamId = id();
+      const { teamId, patch } = beginWrite();
       const r = await teamCall("team_admin_member_reissue", { teamId, memberId });
       // Their row as the server now has it: invited again, until the new invite is used.
-      patch(teamId, putMember(r.member));
+      patch(putMember(r.member));
       return r.invite;
     },
     saveGrants: async (memberId, grants) => {
-      const teamId = id();
+      const { teamId, patch } = beginWrite();
       const saved = await teamCall("team_admin_set_grants", { teamId, memberId, grants });
-      patch(teamId, (o) => ({ ...o, grants: { ...o.grants, [memberId]: saved } }));
+      patch((o) => ({ ...o, grants: { ...o.grants, [memberId]: saved } }));
       return saved;
     },
     rename: async (name) => {
-      const teamId = id();
+      const { teamId, patch } = beginWrite();
       const team = await teamCall("team_admin_rename", { teamId, name });
-      patch(teamId, (o) => ({ ...o, team }));
+      patch((o) => ({ ...o, team }));
     },
     createFolder: async (name, color) => {
-      const teamId = id();
+      const { teamId, patch } = beginWrite();
       const f = await teamCall("team_admin_folder_create", { teamId, name, color });
       if (!get().overview?.folders.some((folder) => folder.name === f.name)) {
-        patch(teamId, (o) => ({ ...o, folders: [...o.folders, f] }));
+        patch((o) => ({ ...o, folders: [...o.folders, f] }));
       }
     },
     editFolder: async (name, next, color, renamed) => {
-      const teamId = id();
+      const { teamId, patch } = beginWrite();
       let now = name;
       // The rename first: a taken name is the likely refusal, and leaves nothing half-done.
       if (next !== name) {
         const f = await teamCall("team_admin_folder_rename", { teamId, name, next });
-        patch(teamId, putFolder(name, f));
+        patch(putFolder(name, f));
         now = f.name;
         renamed?.(now);
       }
       if (color !== null) {
         const f = await teamCall("team_admin_folder_color", { teamId, name: now, color });
-        patch(teamId, putFolder(now, f));
+        patch(putFolder(now, f));
       }
     },
     deleteFolder: async (name) => {
-      const teamId = id();
+      const { teamId, patch } = beginWrite();
       await teamCall("team_admin_folder_delete", { teamId, name });
-      patch(teamId, (o) => ({
+      patch((o) => ({
         ...o,
         folders: o.folders.filter((f) => f.name !== name),
         grants: mapRules(o, (g) => (g.scope.kind === "folder" && g.scope.name === name ? null : g)),

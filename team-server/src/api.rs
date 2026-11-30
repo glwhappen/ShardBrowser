@@ -343,8 +343,10 @@ async fn member_gate(State(st): State<AppState>, req: Request, next: Next) -> Re
     match require_member(&st, req.headers()) {
         Ok(c) => {
             if !c.admin {
-                if let Err(e) = st.store.seen(&c.member.id, &c.token_hash) {
-                    tracing::warn!("last seen: {e:#}");
+                match st.store.seen(&c.member.id, &c.token_hash) {
+                    Ok(true) => tell_roster(&st).await,
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!("last seen: {e:#}"),
                 }
             }
             next.run(req).await
@@ -734,6 +736,10 @@ async fn tell(st: &AppState, ids: &[String], what: &'static str, id: &str) {
     }
 }
 
+async fn tell_roster(st: &AppState) {
+    st.hub.send_to(ADMIN_ID, Event::RosterChanged).await;
+}
+
 /// A change in the team goes to the members who may See the item and to
 /// nobody else: that something hidden changed is itself not theirs to know.
 async fn tell_team(st: &AppState, what: &'static str, id: &str, sees: impl Fn(&[Grant]) -> bool) {
@@ -835,6 +841,7 @@ async fn members_create(
     let token = auth::new_member_token();
     let id = uuid::Uuid::new_v4().to_string();
     let member = st.store.add_member(&id, name, &auth::token_hash(&token))?;
+    tell_roster(&st).await;
     Ok((StatusCode::CREATED, Json(CreatedMember { member, token })))
 }
 
@@ -880,6 +887,7 @@ async fn member_set_active(
     let event = if body.active { Event::GrantsChanged { epoch } } else { Event::Revoked };
     st.hub.send_to(&id, event).await;
     tell_freed(&st, &freed).await;
+    tell_roster(&st).await;
     Ok(Json(st.store.member(&id)?.ok_or_else(ApiError::missing)?))
 }
 
@@ -895,6 +903,7 @@ async fn member_reissue(
     let token = auth::new_member_token();
     let member = st.store.reissue_token(&id, &auth::token_hash(&token))?.ok_or_else(ApiError::missing)?;
     st.hub.send_to(&id, Event::TokenReplaced).await;
+    tell_roster(&st).await;
     Ok(Json(CreatedMember { member, token }))
 }
 
@@ -913,6 +922,7 @@ async fn member_delete(
     };
     st.hub.send_to(&id, Event::Revoked).await;
     tell_freed(&st, &freed).await;
+    tell_roster(&st).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1029,6 +1039,7 @@ async fn member_set_grants(
     }
     let epoch = st.store.set_grants(&id, &body.grants)?;
     st.hub.send_to(&id, Event::GrantsChanged { epoch }).await;
+    tell_roster(&st).await;
     let grants = stored_grants(&st, &id)?;
     Ok(Json(GrantsAck { id, epoch, grants }))
 }
@@ -5155,6 +5166,7 @@ mod tests {
         let a = admin(&st);
         let (vera_id, vera) = member(&st, "Vera", vec![]).await;
         let (sam_id, _) = member(&st, "Sam", vec![]).await;
+        assert_eq!(answer(&st, ask("GET", "/me", &vera), None).await.0, StatusCode::OK);
         let mut vera_live = st.hub.subscribe(&vera_id).await;
         let mut sam_live = st.hub.subscribe(&sam_id).await;
         let (mut admin_live, _seat) = listen(&st, &hdr(&a)).await.unwrap();
@@ -5162,6 +5174,7 @@ mod tests {
             answer(&st, ask("PATCH", &format!("/admin/members/{sam_id}"), &a), Some(json!({ "active": false }))).await;
         assert_eq!(code, StatusCode::OK);
         heard(&mut sam_live);
+        assert_eq!(heard(&mut admin_live), vec![Event::RosterChanged]);
 
         let (code, _) = answer(&st, ask("PATCH", "/admin/team", &vera), Some(json!({ "name": "Mine" }))).await;
         assert_eq!(code, StatusCode::UNAUTHORIZED);
@@ -6951,6 +6964,55 @@ mod tests {
     /// One member's row in `GET /admin/members`.
     fn row_of(rows: &Value, id: &str) -> Value {
         rows.as_array().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap_or_else(|| panic!("no {id} in {rows}"))
+    }
+
+    #[tokio::test]
+    async fn roster_changes_reach_both_admin_sockets_and_no_member_socket() {
+        let st = state();
+        let a = admin(&st);
+        let (_, observer) = member(&st, "Sam", vec![]).await;
+        let (mut here, _here) = listen(&st, &hdr(&a)).await.unwrap();
+        let (mut there, _there) = listen(&st, &hdr(&a)).await.unwrap();
+        let (mut member_live, _member) = listen(&st, &hdr(&observer)).await.unwrap();
+        let mut expect_roster = |changed| {
+            let expected = if changed { vec![Event::RosterChanged] } else { vec![] };
+            assert_eq!(heard(&mut here), expected);
+            assert_eq!(heard(&mut there), expected);
+            assert!(heard(&mut member_live).is_empty());
+        };
+
+        let (code, created) = answer(&st, ask("POST", "/admin/members", &a), Some(json!({ "name": "Vera" }))).await;
+        assert_eq!(code, StatusCode::CREATED);
+        expect_roster(true);
+        let path = format!("/admin/members/{}", created["id"].as_str().unwrap());
+        let invite = created["token"].as_str().unwrap();
+
+        assert_eq!(answer(&st, ask("GET", "/me", invite), None).await.0, StatusCode::OK);
+        expect_roster(true);
+        assert_eq!(answer(&st, ask("GET", "/permission", invite), None).await.0, StatusCode::OK);
+        expect_roster(false);
+
+        let grants = json!({ "grants": [{ "scope": { "kind": "team" }, "action": "see", "allow": true }] });
+        assert_eq!(answer(&st, ask("PUT", &format!("{path}/grants"), &a), Some(grants)).await.0, StatusCode::OK);
+        expect_roster(true);
+        for active in [false, true] {
+            assert_eq!(answer(&st, ask("PATCH", &path, &a), Some(json!({ "active": active }))).await.0, StatusCode::OK);
+            expect_roster(true);
+        }
+
+        let (code, reissued) = answer(&st, ask("POST", &format!("{path}/token"), &a), None).await;
+        assert_eq!(code, StatusCode::OK);
+        expect_roster(true);
+        assert_eq!(answer(&st, ask("GET", "/me", invite), None).await.0, StatusCode::UNAUTHORIZED);
+        expect_roster(false);
+        let invite = reissued["token"].as_str().unwrap();
+        assert_eq!(answer(&st, ask("GET", "/me", invite), None).await.0, StatusCode::OK);
+        expect_roster(true);
+
+        assert_eq!(answer(&st, ask("DELETE", &path, &a), None).await.0, StatusCode::NO_CONTENT);
+        expect_roster(true);
+        assert_eq!(answer(&st, ask("DELETE", &path, &a), None).await.0, StatusCode::NOT_FOUND);
+        expect_roster(false);
     }
 
     #[tokio::test]

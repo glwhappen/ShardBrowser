@@ -1480,27 +1480,42 @@ impl Store {
         Ok(out)
     }
 
-    /// Note a request from a member with this token; written at most once a minute each.
-    pub fn seen(&self, member_id: &str, token_hash: &str) -> Result<()> {
+    /// Note a request from a member, at most once a minute. True when their current invite was first used.
+    pub fn seen(&self, member_id: &str, token_hash: &str) -> Result<bool> {
         self.seen_at(member_id, token_hash, now())
     }
 
     /// Only while the token is still theirs: a request let in just before a
     /// re-issue does not mark the new invite used.
-    fn seen_at(&self, member_id: &str, token_hash: &str, at: u64) -> Result<()> {
-        {
-            let mut seen = self.seen.lock().unwrap();
+    fn seen_at(&self, member_id: &str, token_hash: &str, at: u64) -> Result<bool> {
+        let seen_recently = || {
             let recent = |(hash, last): &(String, u64)| hash == token_hash && last.abs_diff(at) < SEEN_EVERY_SECS;
-            if seen.get(member_id).is_some_and(recent) {
-                return Ok(());
-            }
-            seen.insert(member_id.to_owned(), (token_hash.to_owned(), at));
+            self.seen.lock().unwrap().get(member_id).is_some_and(recent)
+        };
+        if seen_recently() {
+            return Ok(false);
         }
-        self.lock().execute(
+        let db = self.lock();
+        // A request that got the database first may have already recorded this token.
+        if seen_recently() {
+            return Ok(false);
+        }
+        let first_use = db
+            .query_row(
+                "SELECT last_seen_at IS NULL FROM members WHERE id = ?1 AND token_hash = ?2",
+                params![member_id, token_hash],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?;
+        let Some(first_use) = first_use else {
+            return Ok(false);
+        };
+        db.execute(
             "UPDATE members SET last_seen_at = ?2 WHERE id = ?1 AND token_hash = ?3",
             params![member_id, at as i64, token_hash],
         )?;
-        Ok(())
+        self.seen.lock().unwrap().insert(member_id.to_owned(), (token_hash.to_owned(), at));
+        Ok(first_use)
     }
 
     /// Put a new token in place of a member's: the old hash is kept as replaced,
@@ -1614,14 +1629,36 @@ impl Store {
     /// epoch. One statement per row would let a launcher fetch a half-written
     /// table, so this is a transaction and the epoch moves with it.
     pub fn set_grants(&self, member_id: &str, grants: &[Grant]) -> Result<u64> {
+        match self.write_grants(member_id, None, grants)? {
+            Ok((epoch, _)) => Ok(epoch),
+            Err(Refusal::Missing) => bail!("no such member: {member_id}"),
+            Err(e) => bail!("grants not written: {e:?}"),
+        }
+    }
+
+    /// A checked write uses the rules the editor originally read. Compare the
+    /// table, since unrelated changes to what a member can see also bump the epoch.
+    pub(crate) fn write_grants(
+        &self,
+        member_id: &str,
+        mut base_grants: Option<Vec<Grant>>,
+        grants: &[Grant],
+    ) -> Result<std::result::Result<(u64, Vec<Grant>), Refusal>> {
+        if let Some(base) = &mut base_grants {
+            view::sort_rules(base);
+        }
         let mut db = self.lock();
         let tx = db.transaction()?;
-        let exists: bool = tx
-            .query_row("SELECT 1 FROM members WHERE id = ?1", params![member_id], |_| Ok(true))
-            .optional()?
-            .unwrap_or(false);
-        if !exists {
-            bail!("no such member: {member_id}");
+        let current: Option<i64> = tx
+            .query_row("SELECT epoch FROM members WHERE id = ?1", params![member_id], |row| row.get(0))
+            .optional()?;
+        let Some(current) = current else { return Ok(Err(Refusal::Missing)) };
+        if let Some(base) = base_grants {
+            let mut stored = grants_in(&tx, member_id)?;
+            view::sort_rules(&mut stored);
+            if stored != base {
+                return Ok(Err(Refusal::Stale { current: current as u64 }));
+            }
         }
         tx.execute("DELETE FROM grants WHERE member_id = ?1", params![member_id])?;
         for g in grants {
@@ -1641,8 +1678,10 @@ impl Store {
             )?;
         }
         let epoch = bump_epoch(&tx, member_id)?;
+        let mut stored = grants_in(&tx, member_id)?;
+        view::sort_rules(&mut stored);
         tx.commit()?;
-        Ok(epoch)
+        Ok(Ok((epoch, stored)))
     }
 
     // ---- the team's own profiles ----
@@ -4928,20 +4967,20 @@ mod tests {
         let seen = |s: &Store| s.member("m1").unwrap().unwrap().last_seen_at;
         assert_eq!(seen(&s), None, "invited, never seen");
 
-        s.seen_at("m1", "h1", 1_000).unwrap();
+        assert!(s.seen_at("m1", "h1", 1_000).unwrap());
         assert_eq!(seen(&s), Some(1_000));
         s.holds();
         // Within the minute: not even the database is held.
-        s.seen_at("m1", "h1", 1_059).unwrap();
+        assert!(!s.seen_at("m1", "h1", 1_059).unwrap());
         assert_eq!(s.holds(), 0);
         assert_eq!(seen(&s), Some(1_000));
-        s.seen_at("m1", "h1", 1_060).unwrap();
+        assert!(!s.seen_at("m1", "h1", 1_060).unwrap());
         assert_eq!(seen(&s), Some(1_060));
         // A clock set back far is written too, rather than waited out.
-        s.seen_at("m1", "h1", 60).unwrap();
+        assert!(!s.seen_at("m1", "h1", 60).unwrap());
         assert_eq!(seen(&s), Some(60));
         // Someone not there is not an error.
-        s.seen_at("m-gone", "h9", 5_000).unwrap();
+        assert!(!s.seen_at("m-gone", "h9", 5_000).unwrap());
         assert_eq!(s.members().unwrap()[0].last_seen_at, Some(60));
     }
 
@@ -4950,7 +4989,7 @@ mod tests {
         let s = Store::open_memory().unwrap();
         s.add_member("m1", "Vera", "old").unwrap();
         s.set_grants("m1", &[grant(Scope::Team, Action::See, true)]).unwrap();
-        s.seen_at("m1", "old", 1_000).unwrap();
+        assert!(s.seen_at("m1", "old", 1_000).unwrap());
         let before = s.member("m1").unwrap().unwrap();
 
         let m = s.reissue_token("m1", "new").unwrap().unwrap();
@@ -4961,7 +5000,7 @@ mod tests {
         assert!(!s.token_replaced("new").unwrap() && !s.token_replaced("never").unwrap());
         // Their rules stay; and seen again at once, the minute starts afresh.
         assert_eq!(s.grants_of("m1").unwrap().len(), 1);
-        s.seen_at("m1", "new", 1_010).unwrap();
+        assert!(s.seen_at("m1", "new", 1_010).unwrap());
         assert_eq!(s.member("m1").unwrap().unwrap().last_seen_at, Some(1_010));
 
         assert!(s.reissue_token("nobody", "x").unwrap().is_none());
@@ -4978,10 +5017,10 @@ mod tests {
         s.add_member("m1", "Vera", "old").unwrap();
         // Let in with the old token; the re-issue lands before it is noted.
         s.reissue_token("m1", "new").unwrap().unwrap();
-        s.seen_at("m1", "old", 1_000).unwrap();
+        assert!(!s.seen_at("m1", "old", 1_000).unwrap());
         assert_eq!(s.member("m1").unwrap().unwrap().last_seen_at, None, "still only invited");
         // Nor does that note hold back the new token's first one.
-        s.seen_at("m1", "new", 1_001).unwrap();
+        assert!(s.seen_at("m1", "new", 1_001).unwrap());
         assert_eq!(s.member("m1").unwrap().unwrap().last_seen_at, Some(1_001));
     }
 

@@ -33,6 +33,8 @@ pub enum Event {
     /// The admin re-issued this member's token: the one in use stops working now.
     /// Not a removal: they stay in the team under the new invite. Said, then closed.
     TokenReplaced,
+    /// The member list or its grants changed. Only admin sockets hear this.
+    RosterChanged,
     /// Something in the team's own data changed, told only to the members who
     /// may see that item. Carries no secrets: the launcher refetches.
     /// `what`: profile, proxy, folder, trash, lease (opened, closed or ran out), team
@@ -215,6 +217,7 @@ mod tests {
         // A re-issue is its own kind, never read as a removal.
         assert_eq!(wire(Event::TokenReplaced), serde_json::json!({ "kind": "token-replaced" }));
         assert_eq!(wire(Event::Revoked), serde_json::json!({ "kind": "revoked" }));
+        assert_eq!(wire(Event::RosterChanged), serde_json::json!({ "kind": "roster-changed" }));
     }
 
     #[tokio::test]

@@ -72,7 +72,7 @@ export type TeamCommands = {
   team_admin_member_delete: { args: { teamId: string; memberId: string }; result: null };
   team_admin_member_reissue: { args: { teamId: string; memberId: string }; result: CreatedMember };
   team_admin_grants: { args: { teamId: string; memberId: string }; result: Grant[] };
-  team_admin_set_grants: { args: { teamId: string; memberId: string; grants: Grant[] }; result: Grant[] };
+  team_admin_set_grants: { args: { teamId: string; memberId: string; grants: Grant[]; baseGrants?: Grant[] }; result: Grant[] };
   team_admin_rename: { args: { teamId: string; name: string }; result: TeamInfo };
   team_admin_folder_create: { args: { teamId: string; name: string; color?: string }; result: TeamFolder };
   team_admin_folder_rename: { args: { teamId: string; name: string; next: string }; result: TeamFolder };

@@ -6,7 +6,8 @@ import { newId } from "./store";
 import { eachTeamProfile, teamReadRefusal } from "./spaces";
 import type { Grant, TeamAction } from "../../entities/team/model/types";
 import type { MockTrashRow } from "./teamTrash";
-import { decide, mergeGrants, sortGrants } from "../../entities/team/lib/decide";
+import { decide, mergeGrants, sameGrants, sortGrants } from "../../entities/team/lib/decide";
+import { TEAM_REFUSALS } from "../../shared/api/teamRefusals";
 
 /** `last_seen_at`: null until their invite is used; `epoch` moves with their rights and switch. */
 export type MockTeamMember = {
@@ -226,10 +227,14 @@ export const teamHandlers: Record<string, Handler> = {
   },
   // GET /admin/members/:id/grants.
   team_admin_grants: ({ teamId, memberId }, { state }) => copyRules(stored(member(adminServer(state, teamId), memberId).grants)),
-  // PUT /admin/members/:id/grants, then the list read back.
-  team_admin_set_grants: ({ teamId, memberId, grants }, ctx) => {
+  // The editor sends the rules it opened; callers without them keep the legacy write.
+  team_admin_set_grants: ({ teamId, memberId, grants, baseGrants }, ctx) => {
     const m = member(adminServer(ctx.state, teamId), memberId);
-    m.grants = stored(grantsArg(grants));
+    const next = stored(grantsArg(grants));
+    if (baseGrants != null && !sameGrants(stored(m.grants), stored(grantsArg(baseGrants)))) {
+      throw TEAM_REFUSALS.grantsChanged;
+    }
+    m.grants = next;
     m.epoch = (m.epoch ?? 1) + 1;
     saved(ctx);
     return copyRules(m.grants);

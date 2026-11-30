@@ -201,7 +201,7 @@ pub fn router(state: AppState) -> Router {
     let admin = Router::new()
         .route("/admin/members", get(members_list).post(members_create))
         .route("/admin/members/:id", patch(member_set_active).delete(member_delete))
-        .route("/admin/members/:id/grants", get(member_grants).put(member_set_grants))
+        .route("/admin/members/:id/grants", get(member_grants).put(member_set_grants).patch(member_patch_grants))
         .route("/admin/members/:id/token", post(member_reissue))
         .route("/admin/folders", post(admin_folder_create))
         .route(
@@ -343,8 +343,10 @@ async fn member_gate(State(st): State<AppState>, req: Request, next: Next) -> Re
     match require_member(&st, req.headers()) {
         Ok(c) => {
             if !c.admin {
-                if let Err(e) = st.store.seen(&c.member.id, &c.token_hash) {
-                    tracing::warn!("last seen: {e:#}");
+                match st.store.seen(&c.member.id, &c.token_hash) {
+                    Ok(true) => tell_roster(&st).await,
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!("last seen: {e:#}"),
                 }
             }
             next.run(req).await
@@ -734,6 +736,10 @@ async fn tell(st: &AppState, ids: &[String], what: &'static str, id: &str) {
     }
 }
 
+async fn tell_roster(st: &AppState) {
+    st.hub.send_to(ADMIN_ID, Event::RosterChanged).await;
+}
+
 /// A change in the team goes to the members who may See the item and to
 /// nobody else: that something hidden changed is itself not theirs to know.
 async fn tell_team(st: &AppState, what: &'static str, id: &str, sees: impl Fn(&[Grant]) -> bool) {
@@ -835,6 +841,7 @@ async fn members_create(
     let token = auth::new_member_token();
     let id = uuid::Uuid::new_v4().to_string();
     let member = st.store.add_member(&id, name, &auth::token_hash(&token))?;
+    tell_roster(&st).await;
     Ok((StatusCode::CREATED, Json(CreatedMember { member, token })))
 }
 
@@ -880,6 +887,7 @@ async fn member_set_active(
     let event = if body.active { Event::GrantsChanged { epoch } } else { Event::Revoked };
     st.hub.send_to(&id, event).await;
     tell_freed(&st, &freed).await;
+    tell_roster(&st).await;
     Ok(Json(st.store.member(&id)?.ok_or_else(ApiError::missing)?))
 }
 
@@ -895,6 +903,7 @@ async fn member_reissue(
     let token = auth::new_member_token();
     let member = st.store.reissue_token(&id, &auth::token_hash(&token))?.ok_or_else(ApiError::missing)?;
     st.hub.send_to(&id, Event::TokenReplaced).await;
+    tell_roster(&st).await;
     Ok(Json(CreatedMember { member, token }))
 }
 
@@ -913,6 +922,7 @@ async fn member_delete(
     };
     st.hub.send_to(&id, Event::Revoked).await;
     tell_freed(&st, &freed).await;
+    tell_roster(&st).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -990,6 +1000,12 @@ struct SetGrants {
     grants: Vec<Grant>,
 }
 
+#[derive(Deserialize)]
+struct PatchGrants {
+    base_grants: Vec<Grant>,
+    grants: Vec<Grant>,
+}
+
 /// A table as stored: duplicates merged, a refusal beside an allow kept as the refusal.
 #[derive(Debug, Serialize)]
 struct GrantsAck {
@@ -1024,12 +1040,28 @@ async fn member_set_grants(
     Json(body): Json<SetGrants>,
 ) -> Result<Json<GrantsAck>, ApiError> {
     require_admin(&st, &headers)?;
-    if st.store.member(&id)?.is_none() {
-        return Err(ApiError::missing());
-    }
-    let epoch = st.store.set_grants(&id, &body.grants)?;
+    write_member_grants(&st, id, None, &body.grants).await
+}
+
+async fn member_patch_grants(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<PatchGrants>,
+) -> Result<Json<GrantsAck>, ApiError> {
+    require_admin(&st, &headers)?;
+    write_member_grants(&st, id, Some(body.base_grants), &body.grants).await
+}
+
+async fn write_member_grants(
+    st: &AppState,
+    id: String,
+    base_grants: Option<Vec<Grant>>,
+    grants: &[Grant],
+) -> Result<Json<GrantsAck>, ApiError> {
+    let (epoch, grants) = st.store.write_grants(&id, base_grants, grants)??;
     st.hub.send_to(&id, Event::GrantsChanged { epoch }).await;
-    let grants = stored_grants(&st, &id)?;
+    tell_roster(st).await;
     Ok(Json(GrantsAck { id, epoch, grants }))
 }
 
@@ -5155,6 +5187,7 @@ mod tests {
         let a = admin(&st);
         let (vera_id, vera) = member(&st, "Vera", vec![]).await;
         let (sam_id, _) = member(&st, "Sam", vec![]).await;
+        assert_eq!(answer(&st, ask("GET", "/me", &vera), None).await.0, StatusCode::OK);
         let mut vera_live = st.hub.subscribe(&vera_id).await;
         let mut sam_live = st.hub.subscribe(&sam_id).await;
         let (mut admin_live, _seat) = listen(&st, &hdr(&a)).await.unwrap();
@@ -5162,6 +5195,7 @@ mod tests {
             answer(&st, ask("PATCH", &format!("/admin/members/{sam_id}"), &a), Some(json!({ "active": false }))).await;
         assert_eq!(code, StatusCode::OK);
         heard(&mut sam_live);
+        assert_eq!(heard(&mut admin_live), vec![Event::RosterChanged]);
 
         let (code, _) = answer(&st, ask("PATCH", "/admin/team", &vera), Some(json!({ "name": "Mine" }))).await;
         assert_eq!(code, StatusCode::UNAUTHORIZED);
@@ -6954,6 +6988,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn roster_changes_reach_both_admin_sockets_and_no_member_socket() {
+        let st = state();
+        let a = admin(&st);
+        let (_, observer) = member(&st, "Sam", vec![]).await;
+        let (mut here, _here) = listen(&st, &hdr(&a)).await.unwrap();
+        let (mut there, _there) = listen(&st, &hdr(&a)).await.unwrap();
+        let (mut member_live, _member) = listen(&st, &hdr(&observer)).await.unwrap();
+        let mut expect_roster = |changed| {
+            let expected = if changed { vec![Event::RosterChanged] } else { vec![] };
+            assert_eq!(heard(&mut here), expected);
+            assert_eq!(heard(&mut there), expected);
+            assert!(heard(&mut member_live).is_empty());
+        };
+
+        let (code, created) = answer(&st, ask("POST", "/admin/members", &a), Some(json!({ "name": "Vera" }))).await;
+        assert_eq!(code, StatusCode::CREATED);
+        expect_roster(true);
+        let path = format!("/admin/members/{}", created["id"].as_str().unwrap());
+        let invite = created["token"].as_str().unwrap();
+
+        assert_eq!(answer(&st, ask("GET", "/me", invite), None).await.0, StatusCode::OK);
+        expect_roster(true);
+        assert_eq!(answer(&st, ask("GET", "/permission", invite), None).await.0, StatusCode::OK);
+        expect_roster(false);
+
+        let grants = json!({ "grants": [{ "scope": { "kind": "team" }, "action": "see", "allow": true }] });
+        assert_eq!(answer(&st, ask("PUT", &format!("{path}/grants"), &a), Some(grants)).await.0, StatusCode::OK);
+        expect_roster(true);
+        for active in [false, true] {
+            assert_eq!(answer(&st, ask("PATCH", &path, &a), Some(json!({ "active": active }))).await.0, StatusCode::OK);
+            expect_roster(true);
+        }
+
+        let (code, reissued) = answer(&st, ask("POST", &format!("{path}/token"), &a), None).await;
+        assert_eq!(code, StatusCode::OK);
+        expect_roster(true);
+        assert_eq!(answer(&st, ask("GET", "/me", invite), None).await.0, StatusCode::UNAUTHORIZED);
+        expect_roster(false);
+        let invite = reissued["token"].as_str().unwrap();
+        assert_eq!(answer(&st, ask("GET", "/me", invite), None).await.0, StatusCode::OK);
+        expect_roster(true);
+
+        assert_eq!(answer(&st, ask("DELETE", &path, &a), None).await.0, StatusCode::NO_CONTENT);
+        expect_roster(true);
+        assert_eq!(answer(&st, ask("DELETE", &path, &a), None).await.0, StatusCode::NOT_FOUND);
+        expect_roster(false);
+    }
+
+    #[tokio::test]
     async fn a_member_reads_as_invited_until_their_invite_is_used() {
         let st = state();
         let (vera_id, vera) = member(&st, "Vera", vec![allow(Scope::Team, Action::See)]).await;
@@ -7019,6 +7102,55 @@ mod tests {
         assert_eq!(answer(&st, ask("GET", &uri, &a), None).await.1, ack["grants"]);
         let epoch = st.store.member(&vera_id).unwrap().unwrap().epoch;
         assert_eq!(ack["epoch"].as_u64(), Some(epoch));
+    }
+
+    #[tokio::test]
+    async fn a_grant_save_cannot_replace_a_table_changed_since_it_was_read() {
+        let st = state();
+        let a = admin(&st);
+        let (id, token) = member(&st, "Vera", vec![
+            allow(Scope::Team, Action::See),
+            allow(folder("Ads"), Action::Start),
+        ]).await;
+        let uri = format!("/admin/members/{id}/grants");
+        let (mut admin_live, _seat) = listen(&st, &hdr(&a)).await.unwrap();
+        let (mut member_live, _member_seat) = listen(&st, &hdr(&token)).await.unwrap();
+        let (code, base_here) = answer(&st, ask("GET", &uri, &a), None).await;
+        assert_eq!(code, StatusCode::OK);
+        let (code, base_there) = answer(&st, ask("GET", &uri, &a), None).await;
+        assert_eq!((code, &base_there), (StatusCode::OK, &base_here));
+
+        let rule = |action: &str, allow: bool| json!({ "scope": { "kind": "team" }, "action": action, "allow": allow });
+        let start = rule("start", true);
+        let see = rule("see", false);
+        let mut reordered_base = base_here.as_array().unwrap().clone();
+        reordered_base.reverse();
+        let before = st.store.member(&id).unwrap().unwrap().epoch;
+        let body = json!({ "base_grants": reordered_base, "grants": [start, rule("see", true), see, start] });
+        let (code, ack) = answer(&st, ask("PATCH", &uri, &a), Some(body)).await;
+        let epoch = before + 1;
+        let kept = json!([see, start]);
+        assert_eq!((code, ack), (StatusCode::OK, json!({ "id": id, "epoch": epoch, "grants": kept })));
+        assert_eq!(heard(&mut member_live), vec![Event::GrantsChanged { epoch }]);
+        assert_eq!(heard(&mut admin_live), vec![Event::RosterChanged]);
+
+        let body = json!({ "base_grants": base_there, "grants": [] });
+        let (code, error) = answer(&st, ask("PATCH", &uri, &a), Some(body)).await;
+        assert_eq!((code, error), (StatusCode::CONFLICT, json!({
+            "code": "stale", "error": "changed since you read it", "current_revision": epoch,
+        })));
+        assert_eq!(st.store.member(&id).unwrap().unwrap().epoch, epoch);
+        assert!(heard(&mut admin_live).is_empty());
+        assert!(heard(&mut member_live).is_empty());
+        let (code, refreshed) = answer(&st, ask("GET", &uri, &a), None).await;
+        assert_eq!((code, &refreshed), (StatusCode::OK, &kept));
+
+        let body = json!({ "base_grants": refreshed, "grants": [] });
+        let (code, ack) = answer(&st, ask("PATCH", &uri, &a), Some(body)).await;
+        let epoch = epoch + 1;
+        assert_eq!((code, ack), (StatusCode::OK, json!({ "id": id, "epoch": epoch, "grants": [] })));
+        assert_eq!(heard(&mut member_live), vec![Event::GrantsChanged { epoch }]);
+        assert_eq!(heard(&mut admin_live), vec![Event::RosterChanged]);
     }
 
     #[tokio::test]

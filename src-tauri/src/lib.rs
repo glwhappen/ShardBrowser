@@ -2474,8 +2474,9 @@ async fn team_admin_set_grants(
     team_id: String,
     member_id: String,
     grants: Vec<team_model::Grant>,
+    base_grants: Option<Vec<team_model::Grant>>,
 ) -> Result<Vec<team_model::Grant>, String> {
-    space::admin::set_grants(&team_id, &member_id, &grants).await.map_err(|e| e.to_string())
+    space::admin::set_grants(&team_id, &member_id, &grants, base_grants.as_deref()).await.map_err(|e| e.to_string())
 }
 
 /// The space menu shows the team's name, so it is told too.
